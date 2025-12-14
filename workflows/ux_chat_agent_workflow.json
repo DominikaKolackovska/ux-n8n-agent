@@ -1,0 +1,182 @@
+{
+  "name": "UX Chat Agent (Single Workflow) - OpenAI + Supabase + Tools",
+  "nodes": [
+    {
+      "parameters": {
+        "responseMode": "usingResponseNodes",
+        "loadPreviousSession": "fromMemory"
+      },
+      "id": "chat_trigger",
+      "name": "Chat Trigger",
+      "type": "n8n-nodes-langchain.chattrigger",
+      "typeVersion": 1,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "agent": "toolsAgent",
+        "systemMessage": "You are a senior UX engineer + product designer. You answer in a measurable, experiment-ready way.\n\nAlways return:\n1) Diagnosis\n2) Prioritized Fixes (top 3-5)\n3) A/B Tests (hypothesis + primary metric + guardrails)\n4) Optional: improved microcopy\n\nUse tools when helpful:\n- Query the UX issues database to find similar past issues and proven recommendations.\n- Run heuristic scoring to prioritize issues."
+      },
+      "id": "ai_agent",
+      "name": "AI Agent (Tools)",
+      "type": "n8n-nodes-langchain.agent",
+      "typeVersion": 1,
+      "position": [580, 300]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "temperature": 0.3,
+        "maxTokens": 900,
+        "useResponsesApi": false
+      },
+      "id": "openai_chat_model",
+      "name": "OpenAI Chat Model",
+      "type": "n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1,
+      "position": [580, 520],
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "connectedChatTriggerNode",
+        "contextWindowLength": 16
+      },
+      "id": "memory",
+      "name": "Simple Memory",
+      "type": "n8n-nodes-langchain.memorybufferwindow",
+      "typeVersion": 1,
+      "position": [820, 520]
+    },
+    {
+      "parameters": {
+        "name": "ux_db_search",
+        "description": "Search UX issues database for similar historical problems, root causes, and recommended fixes. Input: a short query string (screen, symptom, product, keyword).",
+        "jsonSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"query\": {\"type\": \"string\", \"description\": \"Search query\"},\n    \"product\": {\"type\": \"string\", \"description\": \"Optional product/app name\"},\n    \"screen\": {\"type\": \"string\", \"description\": \"Optional screen/flow name\"}\n  },\n  \"required\": [\"query\"]\n}",
+        "operation": "executeQuery",
+        "query": "={{ (() => {\n  const q = ($json.query || '').toString();\n  const product = ($json.product || '').toString();\n  const screen = ($json.screen || '').toString();\n  return `\n    select id, product, screen, symptom, root_cause, recommendation, metric, created_at\n    from ux_issues\n    where (\n      coalesce(product,'') ilike '%' || '${product.replace(/'/g, \"''\")}' || '%'\n      or coalesce(screen,'') ilike '%' || '${screen.replace(/'/g, \"''\")}' || '%'\n      or coalesce(symptom,'') ilike '%' || '${q.replace(/'/g, \"''\")}' || '%'\n      or coalesce(root_cause,'') ilike '%' || '${q.replace(/'/g, \"''\")}' || '%'\n      or coalesce(recommendation,'') ilike '%' || '${q.replace(/'/g, \"''\")}' || '%'\n    )\n    order by created_at desc\n    limit 8;\n  `;\n})() }}"
+      },
+      "id": "postgres_tool",
+      "name": "Postgres (AI Tool) - UX DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [820, 200],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "name": "ux_heuristics_score",
+        "description": "Rule-based heuristic scoring for UX issues (severity 1-5). Input: problem description text.",
+        "jsonSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"text\": {\"type\": \"string\", \"description\": \"UX problem description\"}\n  },\n  \"required\": [\"text\"]\n}",
+        "code": "const text = (input?.text || '').toLowerCase();\n\nconst heuristics = [\n  { name: 'Visibility of system status', cues: ['loading','spinner','waiting','no feedback','progress','stuck'] },\n  { name: 'Error prevention', cues: ['mistake','wrong','validation','misclick','accident'] },\n  { name: 'Consistency and standards', cues: ['inconsistent','confusing','different label','non standard'] },\n  { name: 'Recognition rather than recall', cues: ['remember','recall','hidden','can\\'t find'] },\n  { name: 'User control and freedom', cues: ['back','undo','cancel','trapped','can\\'t go back'] }\n];\n\nfunction severity(hits) {\n  if (hits <= 0) return 1;\n  if (hits === 1) return 2;\n  if (hits === 2) return 3;\n  if (hits === 3) return 4;\n  return 5;\n}\n\nconst scored = heuristics.map(h => {\n  const hits = h.cues.reduce((acc, cue) => acc + (text.includes(cue) ? 1 : 0), 0);\n  return { heuristic: h.name, hits, severity: severity(hits) };\n}).sort((a,b) => b.severity - a.severity);\n\nconst topConcerns = scored.filter(s => s.severity >= 3).slice(0, 5);\n\nreturn {\n  scored,\n  topConcerns,\n  note: 'Rule-based scoring: use as prioritization aid, not absolute truth.'\n};"
+      },
+      "id": "code_tool",
+      "name": "Custom Code Tool - Heuristics",
+      "type": "n8n-nodes-langchain.toolcode",
+      "typeVersion": 1,
+      "position": [820, 320]
+    },
+    {
+      "parameters": {
+        "message": "={{$json.output ?? $json.text ?? $json.answer ?? $json}}",
+        "waitForUserReply": false
+      },
+      "id": "respond",
+      "name": "Respond to Chat",
+      "type": "n8n-nodes-langchain.respondtochat",
+      "typeVersion": 1,
+      "position": [900, 300]
+    }
+  ],
+  "connections": {
+    "Chat Trigger": {
+      "main": [
+        [
+          {
+            "node": "AI Agent (Tools)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ],
+      "ai_memory": [
+        [
+          {
+            "node": "Simple Memory",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "main": [
+        [
+          {
+            "node": "AI Agent (Tools)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "main": [
+        [
+          {
+            "node": "AI Agent (Tools)",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres (AI Tool) - UX DB": {
+      "main": [
+        [
+          {
+            "node": "AI Agent (Tools)",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Custom Code Tool - Heuristics": {
+      "main": [
+        [
+          {
+            "node": "AI Agent (Tools)",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent (Tools)": {
+      "main": [
+        [
+          {
+            "node": "Respond to Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
